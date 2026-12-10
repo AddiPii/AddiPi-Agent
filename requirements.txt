@@ -2,3 +2,4 @@ azure-iot-device>=2.14.0
 azure-storage-blob>=12.19.1
 requests
 dotenv
+rpi-lgpio; platform_machine == "aarch64" or platform_machine == "armv7l"
