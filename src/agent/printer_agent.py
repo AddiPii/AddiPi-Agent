@@ -2,6 +2,7 @@ from utils.logger import get_logger
 from azure.iot.device import IoTHubDeviceClient, MethodResponse, Message
 from azure.storage.blob import BlobServiceClient
 from .octoprint_client import OctoPrintClient
+from .light_controller import LightController
 import os
 from typing import Optional, Dict, Any
 from datetime import datetime
@@ -35,6 +36,9 @@ class PrinterAgent:
 
         # OctoPrint Client
         self.octoprint = OctoPrintClient(octoprint_url, octoprint_api_key)
+
+        # Sterownik lampki LED (domyślnie GPIO 18 BCM)
+        self.light = LightController(pin=int(os.getenv('LIGHT_GPIO_PIN', '18')))
 
         # Lokalny katalog na pliki
         self.local_files_dir = '/tmp/addipi_files'
@@ -140,6 +144,7 @@ class PrinterAgent:
             self.current_file_id = file_id
             self.is_printing = True
             self.print_start_time = time.time()
+            self.light.cancel_auto_off()
 
             # Wyślij telemetrię o rozpoczęciu druku
             self.send_telemetry('print_started', {
@@ -289,6 +294,9 @@ class PrinterAgent:
             self.current_file_id = None
             self.print_start_time = None
 
+            # Automatycznie wyłącz lampkę po 5 minutach od zakończenia druku
+            self.light.schedule_auto_off(300)
+
         elif state.lower() in ['error', 'offline'] and self.is_printing:
             # Druk zakończony błędem
             self.send_telemetry('print_failed', {
@@ -316,7 +324,7 @@ class PrinterAgent:
             self.iot_client.on_method_request_received = self.handle_method_request
 
             logger.info('Agent gotowy do odbierania komend')
-            logger.info('Zarejestrowane metody: startPrint, cancelPrint, getStatus')
+            logger.info('Zarejestrowane metody: startPrint, cancelPrint, getStatus, setLight')
 
             # Wysłij wiadomość o starcie
             self.send_telemetry('agent_started', {
@@ -326,6 +334,7 @@ class PrinterAgent:
             # Główna pętla monitorowania
             while True:
                 self.monitor_print_progress()
+                self.light.check_auto_off()
                 time.sleep(10)  # Sprawdzaj co 10 sekund
 
         except KeyboardInterrupt:
@@ -335,6 +344,7 @@ class PrinterAgent:
             logger.error(f'Błąd w głównej pętli: {e}')
             self.send_telemetry('agent_error', {'error': str(e)})
         finally:
+            self.light.cleanup()
             self.iot_client.disconnect()
             logger.info('Agent zatrzymany')
 
@@ -349,6 +359,8 @@ class PrinterAgent:
                 response = self.handle_cancel_print_method(request)
             elif request.name == "getStatus":
                 response = self.handle_get_status_method(request)
+            elif request.name == "setLight":
+                response = self.handle_set_light_method(request)
             else:
                 response = MethodResponse.create_from_method_request(
                     request,
@@ -366,6 +378,46 @@ class PrinterAgent:
                 request,
                 500,
                 {'error': str(e)}
+            )
+
+    def handle_set_light_method(self, request) -> MethodResponse:
+        """Obsługuje metodę setLight (włączanie / wyłączanie / przełączanie lampki GPIO)"""
+        try:
+            raw_payload = request.payload
+            if isinstance(raw_payload, str) and raw_payload.strip():
+                payload = json.loads(raw_payload)
+            elif isinstance(raw_payload, dict):
+                payload = raw_payload
+            else:
+                payload = {}
+
+            enabled = payload.get('enabled')
+            action = str(payload.get('action', '')).lower().strip()
+
+            if isinstance(enabled, bool):
+                new_state = self.light.set_state(enabled)
+            elif action == 'on':
+                new_state = self.light.set_state(True)
+            elif action == 'off':
+                new_state = self.light.set_state(False)
+            else:
+                new_state = self.light.toggle()
+
+            return MethodResponse.create_from_method_request(
+                request,
+                200,
+                json.dumps({
+                    'status': 'ok',
+                    'lightOn': new_state,
+                    'gpioAvailable': self.light.gpio_available,
+                })
+            )
+        except Exception as e:
+            logger.error(f'❌ Błąd obsługi setLight: {e}')
+            return MethodResponse.create_from_method_request(
+                request,
+                500,
+                json.dumps({'error': str(e)})
             )
 
     def handle_get_status_method(self, request) -> MethodResponse:
@@ -390,6 +442,7 @@ class PrinterAgent:
                 'currentFileId': self.current_file_id,
                 'printerState': printer_state.get('state', {}).get('text', 'Unknown'),
                 'progress': completion if completion is not None else 0.0,  # <-- Zawsze liczba!
+                'lightOn': self.light.is_on,
                 'temperature': {
                     'nozzle': nozzle_temp,
                     'bed': bed_temp
