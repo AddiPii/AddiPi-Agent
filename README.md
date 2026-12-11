@@ -35,12 +35,17 @@ An intelligent agent for managing 3D printers on Raspberry Pi, integrating OctoP
 2. **IoT Hub Communication**
    - Device-to-Cloud (D2C) telemetry transmission
    - Direct Methods support
-   - Method support: `startPrint`, `cancelPrint`, `getStatus`
+   - Method support: `startPrint`, `cancelPrint`, `getStatus`, `setLight`, `connectPrinter`
 
-3. **Printer Status Monitoring**
+3. **Printer Status & Connection Management**
    - Print progress tracking
    - Nozzle and bed temperature retrieval
    - Error detection and job completion
+   - Automatic OctoPrint ↔ printer serial reconnect in the main loop and prior to starting print jobs (with automatic `AUTO` port fallback when USB device names rotate, e.g. `/dev/ttyACM0` → `/dev/ttyACM1`)
+
+4. **Preview LED Light Control (GPIO)**
+   - Remote toggle/on/off via GPIO (default BCM pin `18`) using `rpi-lgpio`
+   - Automatic shutoff 5 minutes after print completion (cancelled automatically if a new print starts)
 
 ## 🔧 System Requirements
 
@@ -84,6 +89,7 @@ pip install -r requirements.txt
 | `azure-storage-blob` | ≥12.19.1 | Access to Azure Blob Storage |
 | `requests` | - | HTTP communication with OctoPrint |
 | `dotenv` | - | Environment variable management |
+| `rpi-lgpio` | ARM (`aarch64` / `armv7l`) | Raspberry Pi GPIO control for LED preview lighting |
 
 ## ⚙️ Configuration
 
@@ -99,6 +105,10 @@ STORAGE_CONN=DefaultEndpointsProtocol=https;AccountName=<account>;AccountKey=<ke
 # OctoPrint
 OCTOPRINT_URL=http://prusai3mk3.local  # OctoPrint URL (default shown)
 OCTOPRINT_API_KEY=<api-key-from-octoprint>
+
+# Optional: GPIO & Serial Auto-Reconnect
+LIGHT_GPIO_PIN=18
+OCTOPRINT_RECONNECT_INTERVAL=30
 ```
 
 ### Environment Variables
@@ -107,8 +117,12 @@ OCTOPRINT_API_KEY=<api-key-from-octoprint>
 |----------|----------|-------------|
 | `DEVICE_CONNECTION_STRING` | ✅ | Azure IoT Hub connection parameters |
 | `STORAGE_CONN` | ✅ | Azure Blob Storage connection parameters |
-| `OCTOPRINT_URL` | ❌ | OctoPrint URL (default: http://prusai3mk3.local) |
+| `OCTOPRINT_URL` | ❌ | OctoPrint URL (default: `http://prusai3mk3.local`) |
 | `OCTOPRINT_API_KEY` | ✅ | API key from OctoPrint |
+| `LIGHT_GPIO_PIN` | ❌ | BCM GPIO pin controlling the preview LED light (default: `18`) |
+| `OCTOPRINT_RECONNECT_INTERVAL` | ❌ | Cooldown in seconds between background OctoPrint reconnect attempts (default: `30`) |
+| `OCTOPRINT_SERIAL_PORT` | ❌ | Optional explicit serial port override for OctoPrint connection |
+| `OCTOPRINT_BAUDRATE` | ❌ | Optional explicit serial baudrate override for OctoPrint connection |
 
 ### Getting Azure Parameters
 
@@ -177,8 +191,9 @@ AddiPi-Agent/
 ├── src/
 │   ├── app.py                    # Application entry point
 │   ├── agent/
-│   │   ├── printer_agent.py      # Main agent logic
-│   │   └── octoprint_client.py   # OctoPrint client
+│   │   ├── printer_agent.py      # Main agent logic & IoT Hub handlers
+│   │   ├── octoprint_client.py   # OctoPrint REST API client
+│   │   └── light_controller.py   # GPIO LED preview light controller
 │   ├── config/
 │   │   └── config.py             # Configuration management
 │   └── utils/
@@ -197,26 +212,33 @@ Application entry point. Initializes configuration and launches the agent.
 Main system component responsible for:
 - Managing IoT Hub connection
 - Fetching and sending telemetry
-- Handling Direct Methods
-- Monitoring print progress
+- Handling Direct Methods (`startPrint`, `cancelPrint`, `getStatus`, `setLight`, `connectPrinter`)
+- Automatically maintaining OctoPrint ↔ printer serial connection
+- Monitoring print progress and scheduling LED auto-off
 - Communicating with Blob Storage
 
 **Class: `PrinterAgent`**
 
 Key methods:
-- `start_print_job()` - Starts a print job
+- `ensure_printer_connected()` - Verifies and establishes OctoPrint serial connection to the printer
+- `start_print_job()` - Connects printer if needed, downloads G-code, uploads to OctoPrint, and starts print
 - `send_telemetry()` - Sends data to IoT Hub
-- `monitor_print_progress()` - Monitors progress
-- `handle_method_request()` - Handles method requests
+- `monitor_print_progress()` - Monitors progress and triggers completion/error telemetry
+- `handle_method_request()` - Routes incoming Direct Method requests
 
 #### [octoprint_client.py](src/agent/octoprint_client.py)
 HTTP wrapper for OctoPrint API. Handles:
-- Printer status retrieval
-- File upload and selection
-- Print control (start, cancel)
-- Job information retrieval
+- Serial connection inspection and connection requests (`/api/connection`)
+- Printer status and temperature retrieval (`/api/printer`)
+- File upload and selection (`/api/files/local`)
+- Print control (start, cancel) and job progress retrieval (`/api/job`)
 
 **Class: `OctoPrintClient`**
+
+#### [light_controller.py](src/agent/light_controller.py)
+Controls Raspberry Pi GPIO output for the camera preview LED light (with simulation fallback on non-RPi hosts) and manages delayed auto-shutoff timers.
+
+**Class: `LightController`**
 
 #### [config.py](src/config/config.py)
 Loads and validates environment variables from `.env` file.
@@ -233,11 +255,13 @@ Azure IoT Hub
       ↓
 PrinterAgent.handle_method_request()
       ↓
+PrinterAgent.ensure_printer_connected()
+      ↓
 OctoPrintClient.upload_and_select_file()
       ↓
 OctoPrintClient.start_print()
       ↓
-[Monitoring Loop]
+[Monitoring & Auto-Reconnect Loop]
       ↓
 PrinterAgent.monitor_print_progress()
       ↓
@@ -246,11 +270,11 @@ Azure IoT Hub (Telemetry)
 
 ## 🔌 API Interface
 
-The agent supports three main Direct Methods in Azure IoT Hub:
+The agent supports five Direct Methods in Azure IoT Hub:
 
 ### 1. **startPrint**
 
-Starts printing a file downloaded from Azure Blob Storage.
+Starts printing a file downloaded from Azure Blob Storage (automatically attempting to connect OctoPrint to the printer first if currently disconnected).
 
 **Request:**
 ```json
@@ -304,7 +328,7 @@ Cancels the current print job.
 
 ### 3. **getStatus**
 
-Retrieves current printer and job status.
+Retrieves current printer, connection, light, and job status.
 
 **Request:**
 ```json
@@ -315,15 +339,61 @@ Retrieves current printer and job status.
 ```json
 {
   "isPrinting": true,
+  "isConnected": true,
+  "isConnecting": false,
+  "connectionState": "Printing",
   "currentJobId": "job-123",
   "currentFileId": "model.gcode",
   "printerState": "Printing",
   "progress": 45.5,
+  "lightOn": true,
   "temperature": {
     "nozzle": 210.5,
     "bed": 60.2
   },
-  "timestamp": "2024-01-20T10:30:45.123456"
+  "timestamp": "2026-12-11T18:13:24.876859"
+}
+```
+
+### 4. **setLight**
+
+Controls the GPIO camera preview LED light (explicit state or toggle).
+
+**Request:**
+```json
+{
+  "enabled": true
+}
+```
+*(or `{ "action": "on" | "off" | "toggle" }`)*
+
+**Response:**
+```json
+{
+  "status": "ok",
+  "lightOn": true,
+  "gpioAvailable": true
+}
+```
+
+### 5. **connectPrinter**
+
+Forces OctoPrint to establish a serial connection with the 3D printer and waits for handshake completion.
+
+**Request:**
+```json
+{}
+```
+
+**Response:**
+```json
+{
+  "status": "connected",
+  "isConnected": true,
+  "isConnecting": false,
+  "connectionState": "Operational",
+  "printerState": "Operational",
+  "timestamp": "2026-12-11T18:15:00.123456"
 }
 ```
 
@@ -522,12 +592,17 @@ Agent do zarządzania drukarkami 3D na Raspberry Pi, integrujący OctoPrint z Az
 2. **Komunikacja z IoT Hub**
    - Wysyłanie telemetrii Device-to-Cloud (D2C)
    - Obsługa metod bezpośrednich (Direct Methods)
-   - Obsługa żądań metod: `startPrint`, `cancelPrint`, `getStatus`
+   - Obsługa żądań metod: `startPrint`, `cancelPrint`, `getStatus`, `setLight`, `connectPrinter`
 
-3. **Monitorowanie stanu drukarki**
+3. **Monitorowanie stanu i automatyczne łączenie z drukarką**
    - Śledzenie postępu drukowania
-   - Pobieranie temperatury dysz i łóżka
+   - Pobieranie temperatury dyszy i stołu
    - Detekcja błędów i zakończeń zadań
+   - Automatyczny reconnect połączenia szeregowego OctoPrint ↔ drukarka w pętli głównej oraz przed startem wydruku (wraz z automatycznym przełączeniem na `AUTO`, gdy port USB zmieni nazwę np. z `/dev/ttyACM0` na `/dev/ttyACM1`)
+
+4. **Sterowanie oświetleniem podglądu LED (GPIO)**
+   - Zdalne włączanie/wyłączanie/przełączanie lampki podglądu kamery przez GPIO (domyślnie pin BCM `18`) z użyciem `rpi-lgpio`
+   - Automatyczne wyłączenie po 5 minutach od zakończenia wydruku (anulowane przy starcie kolejnego zadania)
 
 ## 🔧 Wymagania systemowe
 
@@ -571,6 +646,7 @@ pip install -r requirements.txt
 | `azure-storage-blob` | ≥12.19.1 | Dostęp do Azure Blob Storage |
 | `requests` | - | Komunikacja HTTP z OctoPrint |
 | `dotenv` | - | Zarządzanie zmiennymi środowiska |
+| `rpi-lgpio` | ARM (`aarch64` / `armv7l`) | Sterowanie GPIO Raspberry Pi dla oświetlenia LED |
 
 ## ⚙️ Konfiguracja
 
@@ -586,6 +662,10 @@ STORAGE_CONN=DefaultEndpointsProtocol=https;AccountName=<account>;AccountKey=<ke
 # OctoPrint
 OCTOPRINT_URL=http://prusai3mk3.local  # URL do OctoPrint (domyślnie pokazana wartość)
 OCTOPRINT_API_KEY=<api-key-z-octaprint>
+
+# Opcjonalnie: GPIO i automatyczne łączenie z drukarką
+LIGHT_GPIO_PIN=18
+OCTOPRINT_RECONNECT_INTERVAL=30
 ```
 
 ### Zmienne środowiska
@@ -594,8 +674,12 @@ OCTOPRINT_API_KEY=<api-key-z-octaprint>
 |---------|----------|------|
 | `DEVICE_CONNECTION_STRING` | ✅ | Parametry połączenia Azure IoT Hub |
 | `STORAGE_CONN` | ✅ | Parametry połączenia Azure Blob Storage |
-| `OCTOPRINT_URL` | ❌ | URL do OctoPrint (domyślnie: http://prusai3mk3.local) |
+| `OCTOPRINT_URL` | ❌ | URL do OctoPrint (domyślnie: `http://prusai3mk3.local`) |
 | `OCTOPRINT_API_KEY` | ✅ | Klucz API z OctoPrint |
+| `LIGHT_GPIO_PIN` | ❌ | Pin GPIO (BCM) sterujący lampką podglądu LED (domyślnie: `18`) |
+| `OCTOPRINT_RECONNECT_INTERVAL` | ❌ | Odstęp (w sekundach) między próbami automatycznego połączenia OctoPrinta z drukarką (domyślnie: `30`) |
+| `OCTOPRINT_SERIAL_PORT` | ❌ | Opcjonalne wymuszenie konkretnego portu szeregowego w OctoPrint |
+| `OCTOPRINT_BAUDRATE` | ❌ | Opcjonalne wymuszenie prędkości transmisji (baudrate) w OctoPrint |
 
 ### Pobranie parametrów Azure
 
@@ -664,8 +748,9 @@ AddiPi-Agent/
 ├── src/
 │   ├── app.py                    # Punkt wejścia aplikacji
 │   ├── agent/
-│   │   ├── printer_agent.py      # Główna logika agenta
-│   │   └── octoprint_client.py   # Klient do OctoPrint
+│   │   ├── printer_agent.py      # Główna logika agenta i obsługa IoT Hub
+│   │   ├── octoprint_client.py   # Klient REST API OctoPrint
+│   │   └── light_controller.py   # Sterownik oświetlenia LED (GPIO)
 │   ├── config/
 │   │   └── config.py             # Zarządzanie konfiguracją
 │   └── utils/
@@ -684,26 +769,33 @@ Punkt wejścia aplikacji. Inicjalizuje konfigurację i uruchamia agenta.
 Główny komponent systemu odpowiadający za:
 - Zarządzanie połączeniem z IoT Hub
 - Pobieranie i wysyłanie telemetrii
-- Obsługę metod Direct Methods
-- Monitorowanie postępu drukowania
+- Obsługę metod Direct Methods (`startPrint`, `cancelPrint`, `getStatus`, `setLight`, `connectPrinter`)
+- Automatyczne utrzymywanie połączenia szeregowego OctoPrint ↔ drukarka
+- Monitorowanie postępu drukowania oraz harmonogram wyłączania oświetlenia LED
 - Komunikację z magazynem Blob Storage
 
 **Klasa: `PrinterAgent`**
 
 Kluczowe metody:
-- `start_print_job()` - Uruchamia zadanie drukowania
+- `ensure_printer_connected()` - Sprawdza i nawiązuje połączenie szeregowe OctoPrint z drukarką
+- `start_print_job()` - Łączy z drukarką (jeśli rozłączona), pobiera G-code, przesyła do OctoPrint i uruchamia druk
 - `send_telemetry()` - Wysyła dane do IoT Hub
-- `monitor_print_progress()` - Monitoruje postęp
-- `handle_method_request()` - Obsługuje żądania metod
+- `monitor_print_progress()` - Monitoruje postęp wydruku
+- `handle_method_request()` - Kieruje wywołania Direct Methods do odpowiednich handlerów
 
 #### [octoprint_client.py](src/agent/octoprint_client.py)
 Wrapper HTTP dla API OctoPrint. Obsługuje:
-- Pobieranie stanu drukarki
-- Upload i wybieranie plików
-- Kontrola drukowania (start, anulowanie)
-- Pobieranie informacji o zadaniach
+- Sprawdzanie stanu połączenia szeregowego i wysyłanie żądań połączenia (`/api/connection`)
+- Pobieranie stanu drukarki i temperatur (`/api/printer`)
+- Upload i wybieranie plików (`/api/files/local`)
+- Kontrolę drukowania (start, anulowanie) i pobieranie informacji o zadaniach (`/api/job`)
 
 **Klasa: `OctoPrintClient`**
+
+#### [light_controller.py](src/agent/light_controller.py)
+Steruje wyjściem GPIO na Raspberry Pi dla lampki podglądu LED (z trybem symulacji poza RPi) oraz obsługuje opóźnione automatyczne wyłączanie po zakończeniu druku.
+
+**Klasa: `LightController`**
 
 #### [config.py](src/config/config.py)
 Ładuje i waliduje zmienne środowiska z pliku `.env`.
@@ -720,11 +812,13 @@ Azure IoT Hub
       ↓
 PrinterAgent.handle_method_request()
       ↓
+PrinterAgent.ensure_printer_connected()
+      ↓
 OctoPrintClient.upload_and_select_file()
       ↓
 OctoPrintClient.start_print()
       ↓
-[Monitoring Loop]
+[Monitoring & Auto-Reconnect Loop]
       ↓
 PrinterAgent.monitor_print_progress()
       ↓
@@ -733,11 +827,11 @@ Azure IoT Hub (Telemetria)
 
 ## 🔌 Interfejs API
 
-Agent obsługuje trzy główne metody Direct Methods w Azure IoT Hub:
+Agent obsługuje pięć metod Direct Methods w Azure IoT Hub:
 
 ### 1. **startPrint**
 
-Rozpoczyna drukowanie pliku pobranego z Azure Blob Storage.
+Rozpoczyna drukowanie pliku pobranego z Azure Blob Storage (automatycznie podejmując próbę połączenia OctoPrinta z drukarką, jeśli w momencie wywołania jest rozłączona).
 
 **Żądanie:**
 ```json
@@ -791,7 +885,7 @@ Anuluje bieżące zadanie drukowania.
 
 ### 3. **getStatus**
 
-Pobiera aktualny status drukarki i zadania.
+Pobiera aktualny status drukarki, połączenia z OctoPrintem, oświetlenia LED i zadania.
 
 **Żądanie:**
 ```json
@@ -802,15 +896,61 @@ Pobiera aktualny status drukarki i zadania.
 ```json
 {
   "isPrinting": true,
+  "isConnected": true,
+  "isConnecting": false,
+  "connectionState": "Printing",
   "currentJobId": "job-123",
   "currentFileId": "model.gcode",
   "printerState": "Printing",
   "progress": 45.5,
+  "lightOn": true,
   "temperature": {
     "nozzle": 210.5,
     "bed": 60.2
   },
-  "timestamp": "2024-01-20T10:30:45.123456"
+  "timestamp": "2026-12-11T18:13:24.876859"
+}
+```
+
+### 4. **setLight**
+
+Włącza, wyłącza lub przełącza lampkę LED podglądu kamery podłączoną do GPIO.
+
+**Żądanie:**
+```json
+{
+  "enabled": true
+}
+```
+*(lub `{ "action": "on" | "off" | "toggle" }`)*
+
+**Odpowiedź:**
+```json
+{
+  "status": "ok",
+  "lightOn": true,
+  "gpioAvailable": true
+}
+```
+
+### 5. **connectPrinter**
+
+Wymusza nawiązanie połączenia szeregowego OctoPrint ↔ drukarka i oczekuje na zakończenie procedury łączenia.
+
+**Żądanie:**
+```json
+{}
+```
+
+**Odpowiedź:**
+```json
+{
+  "status": "connected",
+  "isConnected": true,
+  "isConnecting": false,
+  "connectionState": "Operational",
+  "printerState": "Operational",
+  "timestamp": "2026-12-11T18:15:00.123456"
 }
 ```
 
