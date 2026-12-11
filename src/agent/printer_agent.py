@@ -4,6 +4,7 @@ from azure.storage.blob import BlobServiceClient
 from .octoprint_client import OctoPrintClient
 from .light_controller import LightController
 import os
+import threading
 from typing import Optional, Dict, Any
 from datetime import datetime
 import json
@@ -51,7 +52,160 @@ class PrinterAgent:
         self.print_start_time: Optional[float] = None
         self.last_progress_report: float = 0
 
+        # Auto-reconnect OctoPrint -> Drukarka
+        self._connect_lock = threading.Lock()
+        self.auto_reconnect_interval = int(os.getenv('OCTOPRINT_RECONNECT_INTERVAL', '30'))
+        self.last_reconnect_attempt: float = 0.0
+        self._logged_no_ports = False
+
         logger.info('PrinterAgent zainicjalizowany')
+
+    def ensure_printer_connected(
+        self,
+        wait_timeout: float = 0.0,
+        force_attempt: bool = False
+    ) -> Dict[str, Any]:
+        """Sprawdza połączenie OctoPrint z drukarką i w razie potrzeby inicjuje połączenie."""
+        conn = self.octoprint.get_connection_status()
+        if conn.get('is_connected'):
+            self._logged_no_ports = False
+            return {
+                'status': 'connected',
+                'isConnected': True,
+                'isConnecting': False,
+                'connectionState': conn.get('connection_state', 'Operational'),
+            }
+
+        if not conn.get('octoprint_reachable'):
+            return {
+                'status': 'failed',
+                'isConnected': False,
+                'isConnecting': False,
+                'connectionState': 'Unreachable',
+            }
+
+        blocking = force_attempt or wait_timeout > 0
+        acquired = self._connect_lock.acquire(blocking=blocking)
+        if not acquired:
+            return {
+                'status': 'connecting',
+                'isConnected': False,
+                'isConnecting': True,
+                'connectionState': conn.get('connection_state', 'Connecting'),
+            }
+
+        try:
+            conn = self.octoprint.get_connection_status()
+            if conn.get('is_connected'):
+                self._logged_no_ports = False
+                return {
+                    'status': 'connected',
+                    'isConnected': True,
+                    'isConnecting': False,
+                    'connectionState': conn.get('connection_state', 'Operational'),
+                }
+
+            if not conn.get('is_connecting'):
+                available_ports = conn.get('available_ports')
+                if (
+                    not force_attempt
+                    and isinstance(available_ports, list)
+                    and len(available_ports) == 0
+                    and not os.getenv('OCTOPRINT_SERIAL_PORT')
+                ):
+                    if not self._logged_no_ports:
+                        logger.info(
+                            'OctoPrint rozłączony, brak wykrytych portów USB — oczekiwanie na włączenie drukarki...'
+                        )
+                        self._logged_no_ports = True
+                    return {
+                        'status': 'no_ports',
+                        'isConnected': False,
+                        'isConnecting': False,
+                        'connectionState': conn.get('connection_state', 'Closed'),
+                    }
+
+                now = time.time()
+                if not force_attempt and (now - self.last_reconnect_attempt) < self.auto_reconnect_interval:
+                    return {
+                        'status': 'cooldown',
+                        'isConnected': False,
+                        'isConnecting': False,
+                        'connectionState': conn.get('connection_state', 'Closed'),
+                    }
+
+                self._logged_no_ports = False
+                self.last_reconnect_attempt = now
+                logger.info(
+                    f"Próba połączenia OctoPrint z drukarką (stan: {conn.get('connection_state')}, "
+                    f"porty: {available_ports})..."
+                )
+                if not self.octoprint.connect_printer(conn_status=conn):
+                    return {
+                        'status': 'failed',
+                        'isConnected': False,
+                        'isConnecting': False,
+                        'connectionState': conn.get('connection_state', 'Error'),
+                    }
+
+            if wait_timeout <= 0:
+                return {
+                    'status': 'connecting',
+                    'isConnected': False,
+                    'isConnecting': True,
+                    'connectionState': conn.get('connection_state', 'Connecting'),
+                }
+
+            attempt_started = time.time()
+            deadline = attempt_started + wait_timeout
+            while time.time() < deadline:
+                time.sleep(1.5)
+                conn = self.octoprint.get_connection_status()
+                if conn.get('is_connected'):
+                    self._logged_no_ports = False
+                    logger.info(
+                        f"Połączono OctoPrint z drukarką (stan: {conn.get('connection_state')})"
+                    )
+                    return {
+                        'status': 'connected',
+                        'isConnected': True,
+                        'isConnecting': False,
+                        'connectionState': conn.get('connection_state', 'Operational'),
+                    }
+                if not conn.get('is_connecting') and (time.time() - attempt_started) > 4.0:
+                    logger.warning(
+                        f"OctoPrint zakończył próbę połączenia bez powodzenia (stan: {conn.get('connection_state')})"
+                    )
+                    return {
+                        'status': 'failed',
+                        'isConnected': False,
+                        'isConnecting': False,
+                        'connectionState': conn.get('connection_state', 'Offline'),
+                    }
+
+            conn = self.octoprint.get_connection_status()
+            if conn.get('is_connected'):
+                return {
+                    'status': 'connected',
+                    'isConnected': True,
+                    'isConnecting': False,
+                    'connectionState': conn.get('connection_state', 'Operational'),
+                }
+            if conn.get('is_connecting'):
+                return {
+                    'status': 'connecting',
+                    'isConnected': False,
+                    'isConnecting': True,
+                    'connectionState': conn.get('connection_state', 'Connecting'),
+                }
+            return {
+                'status': 'failed',
+                'isConnected': False,
+                'isConnecting': False,
+                'connectionState': conn.get('connection_state', 'Offline'),
+            }
+        finally:
+            self._connect_lock.release()
 
     def download_file_from_blob(self, file_id: str) -> Optional[str]:
         """Pobiera plik z Azure Blob Storage"""
@@ -102,15 +256,29 @@ class PrinterAgent:
     def start_print_job(self, file_id: str, job_id: str) -> bool:
         """Rozpoczyna zadanie drukowania"""
         try:
-            # Sprawdź stan drukarki
+            # Sprawdź stan drukarki; jeśli rozłączona, spróbuj najpierw połączyć w OctoPrint
             if not self.octoprint.is_printer_ready():
-                logger.error('Drukarka nie jest gotowa')
-                self.send_telemetry('print_failed', {
-                    'jobId': job_id,
-                    'fileId': file_id,
-                    'reason': 'printer_not_ready'
-                })
-                return False
+                logger.warning(
+                    f'Drukarka nie jest gotowa przed zadaniem {job_id} — próba połączenia z OctoPrint...'
+                )
+                connect_result = self.ensure_printer_connected(
+                    wait_timeout=20.0,
+                    force_attempt=True
+                )
+                if connect_result.get('isConnected') and not self.octoprint.is_printer_ready():
+                    for _ in range(5):
+                        time.sleep(1)
+                        if self.octoprint.is_printer_ready():
+                            break
+
+                if not self.octoprint.is_printer_ready():
+                    logger.error('Drukarka nie jest gotowa')
+                    self.send_telemetry('print_failed', {
+                        'jobId': job_id,
+                        'fileId': file_id,
+                        'reason': 'printer_not_ready'
+                    })
+                    return False
 
             # Pobierz plik z Blob Storage
             local_path = self.download_file_from_blob(file_id)
@@ -324,7 +492,7 @@ class PrinterAgent:
             self.iot_client.on_method_request_received = self.handle_method_request
 
             logger.info('Agent gotowy do odbierania komend')
-            logger.info('Zarejestrowane metody: startPrint, cancelPrint, getStatus, setLight')
+            logger.info('Zarejestrowane metody: startPrint, cancelPrint, getStatus, setLight, connectPrinter')
 
             # Wysłij wiadomość o starcie
             self.send_telemetry('agent_started', {
@@ -333,6 +501,8 @@ class PrinterAgent:
 
             # Główna pętla monitorowania
             while True:
+                if not self.is_printing:
+                    self.ensure_printer_connected(wait_timeout=0.0, force_attempt=False)
                 self.monitor_print_progress()
                 self.light.check_auto_off()
                 time.sleep(10)  # Sprawdzaj co 10 sekund
@@ -361,6 +531,8 @@ class PrinterAgent:
                 response = self.handle_get_status_method(request)
             elif request.name == "setLight":
                 response = self.handle_set_light_method(request)
+            elif request.name == "connectPrinter":
+                response = self.handle_connect_printer_method(request)
             else:
                 response = MethodResponse.create_from_method_request(
                     request,
@@ -378,6 +550,36 @@ class PrinterAgent:
                 request,
                 500,
                 {'error': str(e)}
+            )
+
+    def handle_connect_printer_method(self, request) -> MethodResponse:
+        """Obsługuje metodę connectPrinter (ręczne wymuszenie połączenia OctoPrint z drukarką)"""
+        try:
+            logger.info('🔌 Ręczne łączenie OctoPrint z drukarką (connectPrinter)...')
+            result = self.ensure_printer_connected(wait_timeout=18.0, force_attempt=True)
+            printer_state = self.octoprint.get_printer_state()
+            raw_printer_state = printer_state.get('state', {}).get('text', 'Offline')
+
+            response_payload = {
+                'status': result.get('status', 'failed'),
+                'isConnected': bool(result.get('isConnected', False)),
+                'isConnecting': bool(result.get('isConnecting', False)),
+                'connectionState': result.get('connectionState', raw_printer_state),
+                'printerState': raw_printer_state,
+                'timestamp': datetime.utcnow().isoformat(),
+            }
+
+            return MethodResponse.create_from_method_request(
+                request,
+                200,
+                json.dumps(response_payload)
+            )
+        except Exception as e:
+            logger.error(f'❌ Błąd obsługi connectPrinter: {e}')
+            return MethodResponse.create_from_method_request(
+                request,
+                500,
+                json.dumps({'error': str(e)})
             )
 
     def handle_set_light_method(self, request) -> MethodResponse:
@@ -425,6 +627,7 @@ class PrinterAgent:
         try:
             logger.info('🔍 Pobieranie statusu drukarki...')
 
+            conn_status = self.octoprint.get_connection_status()
             printer_state = self.octoprint.get_printer_state()
             job_info = self.octoprint.get_job_info()
 
@@ -436,11 +639,27 @@ class PrinterAgent:
             nozzle_temp = temperatures.get('tool0', {}).get('actual', 0.0)
             bed_temp = temperatures.get('bed', {}).get('actual', 0.0)
 
+            raw_printer_state = printer_state.get('state', {}).get('text', 'Unknown')
+            is_connected = bool(conn_status.get('is_connected')) or raw_printer_state.lower() in [
+                'operational',
+                'ready',
+                'printing',
+                'paused',
+                'pausing',
+                'cancelling',
+                'resuming',
+                'finishing',
+            ]
+            is_connecting = bool(conn_status.get('is_connecting')) or raw_printer_state.lower() == 'connecting'
+
             status = {
                 'isPrinting': self.is_printing,
+                'isConnected': is_connected,
+                'isConnecting': is_connecting,
+                'connectionState': conn_status.get('connection_state', raw_printer_state),
                 'currentJobId': self.current_job_id,
                 'currentFileId': self.current_file_id,
-                'printerState': printer_state.get('state', {}).get('text', 'Unknown'),
+                'printerState': raw_printer_state,
                 'progress': completion if completion is not None else 0.0,  # <-- Zawsze liczba!
                 'lightOn': self.light.is_on,
                 'temperature': {
