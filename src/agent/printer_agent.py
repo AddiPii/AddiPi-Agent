@@ -1,4 +1,5 @@
 from utils.logger import get_logger
+from utils.time_utils import utc_iso as _utc_iso
 from azure.iot.device import IoTHubDeviceClient, MethodResponse, Message
 from azure.storage.blob import BlobServiceClient
 from .octoprint_client import OctoPrintClient
@@ -6,7 +7,6 @@ from .light_controller import LightController
 import os
 import threading
 from typing import Optional, Dict, Any
-from datetime import datetime
 import json
 import time
 
@@ -233,7 +233,7 @@ class PrinterAgent:
         try:
             message_data = {
                 'event': event_type,
-                'timestamp': datetime.utcnow().isoformat(),
+                'timestamp': _utc_iso(),
                 'deviceId': 'raspberry-pi-mkt-01',
                 **data
             }
@@ -566,7 +566,7 @@ class PrinterAgent:
                 'isConnecting': bool(result.get('isConnecting', False)),
                 'connectionState': result.get('connectionState', raw_printer_state),
                 'printerState': raw_printer_state,
-                'timestamp': datetime.utcnow().isoformat(),
+                'timestamp': _utc_iso(),
             }
 
             return MethodResponse.create_from_method_request(
@@ -666,7 +666,7 @@ class PrinterAgent:
                     'nozzle': nozzle_temp,
                     'bed': bed_temp
                     },
-                'timestamp': datetime.utcnow().isoformat()
+                'timestamp': _utc_iso()
             }
 
             logger.info(f'✅ Status: {status}')
