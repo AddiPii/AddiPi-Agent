@@ -1,0 +1,31 @@
+name: Agent CI
+
+on:
+  push:
+    branches:
+      - main
+      - development
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Python syntax
+        run: python -m py_compile src/app.py src/agent/*.py src/utils/*.py src/config/*.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -v -s tests
