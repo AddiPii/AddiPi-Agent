@@ -182,6 +182,15 @@ sudo systemctl start addipi-agent
 sudo systemctl status addipi-agent
 ```
 
+### Log Rotation (logrotate)
+
+If `systemd` writes output to `/home/pi/AddiPi-Agent/app.log`, install the provided [`deploy/logrotate-addipi`](deploy/logrotate-addipi) configuration to prevent logs from filling the SD card:
+
+```bash
+sudo cp deploy/logrotate-addipi /etc/logrotate.d/addipi
+sudo chmod 644 /etc/logrotate.d/addipi
+```
+
 ## 🏗️ Architecture
 
 ### Directory Structure
@@ -737,6 +746,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable addipi-agent
 sudo systemctl start addipi-agent
 sudo systemctl status addipi-agent
+```
+
+### Rotacja logów (logrotate)
+
+Jeśli `systemd` zapisuje wyjście do `/home/pi/AddiPi-Agent/app.log`, zainstaluj dostarczony plik [`deploy/logrotate-addipi`](deploy/logrotate-addipi), aby logi nie zapełniły karty SD:
+
+```bash
+sudo cp deploy/logrotate-addipi /etc/logrotate.d/addipi
+sudo chmod 644 /etc/logrotate.d/addipi
 ```
 
 ## 🏗️ Architektura

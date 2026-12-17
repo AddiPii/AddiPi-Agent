@@ -1,0 +1,9 @@
+/home/pi/AddiPi-Agent/app.log /home/pi/publish-camera.log {
+    daily
+    maxsize 20M
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
