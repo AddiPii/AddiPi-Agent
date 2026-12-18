@@ -40,6 +40,9 @@ class PrinterAgent:
 
         # Sterownik lampki LED (domyślnie GPIO 18 BCM)
         self.light = LightController(pin=int(os.getenv('LIGHT_GPIO_PIN', '18')))
+        self.light_auto_off_seconds = float(
+            os.getenv('LIGHT_AUTO_OFF_SECONDS', str(LightController.DEFAULT_AUTO_OFF_SECONDS))
+        )
 
         # Lokalny katalog na pliki
         self.local_files_dir = '/tmp/addipi_files'
@@ -392,6 +395,8 @@ class PrinterAgent:
                 job_id = self.current_job_id
                 self.current_job_id = None
                 self.current_file_id = None
+                self.print_start_time = None
+                self.light.schedule_auto_off(self.light_auto_off_seconds)
 
                 return MethodResponse.create_from_method_request(
                     request,
@@ -462,8 +467,8 @@ class PrinterAgent:
             self.current_file_id = None
             self.print_start_time = None
 
-            # Automatycznie wyłącz lampkę po 5 minutach od zakończenia druku
-            self.light.schedule_auto_off(300)
+            # Automatycznie wyłącz lampkę po okresie bezczynności od zakończenia druku
+            self.light.schedule_auto_off(self.light_auto_off_seconds)
 
         elif state.lower() in ['error', 'offline'] and self.is_printing:
             # Druk zakończony błędem
@@ -480,6 +485,7 @@ class PrinterAgent:
             self.current_job_id = None
             self.current_file_id = None
             self.print_start_time = None
+            self.light.schedule_auto_off(self.light_auto_off_seconds)
 
     def start(self):
         """Uruchamia agenta"""
@@ -504,6 +510,8 @@ class PrinterAgent:
                 if not self.is_printing:
                     self.ensure_printer_connected(wait_timeout=0.0, force_attempt=False)
                 self.monitor_print_progress()
+                if not self.is_printing and self.light.is_on and not self.light.has_auto_off_scheduled:
+                    self.light.schedule_auto_off(self.light_auto_off_seconds)
                 self.light.check_auto_off()
                 time.sleep(10)  # Sprawdzaj co 10 sekund
 
@@ -552,9 +560,25 @@ class PrinterAgent:
                 {'error': str(e)}
             )
 
+    def _parse_method_payload(self, raw_payload) -> Dict[str, Any]:
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                parsed = json.loads(raw_payload)
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+        if isinstance(raw_payload, dict):
+            return raw_payload
+        return {}
+
+    def _on_viewer_activity(self) -> None:
+        if not self.is_printing:
+            self.light.refresh_auto_off(self.light_auto_off_seconds)
+
     def handle_connect_printer_method(self, request) -> MethodResponse:
         """Obsługuje metodę connectPrinter (ręczne wymuszenie połączenia OctoPrint z drukarką)"""
         try:
+            self._on_viewer_activity()
             logger.info('🔌 Ręczne łączenie OctoPrint z drukarką (connectPrinter)...')
             result = self.ensure_printer_connected(wait_timeout=18.0, force_attempt=True)
             printer_state = self.octoprint.get_printer_state()
@@ -585,13 +609,7 @@ class PrinterAgent:
     def handle_set_light_method(self, request) -> MethodResponse:
         """Obsługuje metodę setLight (włączanie / wyłączanie / przełączanie lampki GPIO)"""
         try:
-            raw_payload = request.payload
-            if isinstance(raw_payload, str) and raw_payload.strip():
-                payload = json.loads(raw_payload)
-            elif isinstance(raw_payload, dict):
-                payload = raw_payload
-            else:
-                payload = {}
+            payload = self._parse_method_payload(request.payload)
 
             enabled = payload.get('enabled')
             action = str(payload.get('action', '')).lower().strip()
@@ -604,6 +622,9 @@ class PrinterAgent:
                 new_state = self.light.set_state(False)
             else:
                 new_state = self.light.toggle()
+
+            if new_state and not self.is_printing:
+                self.light.schedule_auto_off(self.light_auto_off_seconds)
 
             return MethodResponse.create_from_method_request(
                 request,
@@ -626,6 +647,10 @@ class PrinterAgent:
         """Zwraca aktualny status drukarki"""
         try:
             logger.info('🔍 Pobieranie statusu drukarki...')
+            payload = self._parse_method_payload(getattr(request, 'payload', None))
+            source = str(payload.get('source', 'viewer')).lower().strip() or 'viewer'
+            if source != 'monitor':
+                self._on_viewer_activity()
 
             conn_status = self.octoprint.get_connection_status()
             printer_state = self.octoprint.get_printer_state()
