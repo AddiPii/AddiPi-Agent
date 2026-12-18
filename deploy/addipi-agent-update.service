@@ -1,0 +1,10 @@
+[Unit]
+Description=Auto-update AddiPi Printer Agent from Git
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pi
+WorkingDirectory=/home/pi/AddiPi-Agent
+ExecStart=/usr/local/bin/addipi-auto-update.sh

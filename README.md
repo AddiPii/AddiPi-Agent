@@ -191,6 +191,20 @@ sudo cp deploy/logrotate-addipi /etc/logrotate.d/addipi
 sudo chmod 644 /etc/logrotate.d/addipi
 ```
 
+### Auto-Update (systemd timer)
+
+To automatically pull updates from `origin/main` every 15 minutes (skipping restarts while a print is active):
+
+```bash
+sudo cp deploy/auto-update.sh /usr/local/bin/addipi-auto-update.sh
+sudo chmod 755 /usr/local/bin/addipi-auto-update.sh
+echo "pi ALL=(root) NOPASSWD: $(command -v systemctl) restart addipi-agent.service" | sudo tee /etc/sudoers.d/addipi-agent-update
+sudo chmod 440 /etc/sudoers.d/addipi-agent-update
+sudo cp deploy/addipi-agent-update.service deploy/addipi-agent-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now addipi-agent-update.timer
+```
+
 ## 🏗️ Architecture
 
 ### Directory Structure
@@ -755,6 +769,20 @@ Jeśli `systemd` zapisuje wyjście do `/home/pi/AddiPi-Agent/app.log`, zainstalu
 ```bash
 sudo cp deploy/logrotate-addipi /etc/logrotate.d/addipi
 sudo chmod 644 /etc/logrotate.d/addipi
+```
+
+### Automatyczna aktualizacja (systemd timer)
+
+Aby automatycznie pobierać aktualizacje z `origin/main` co 15 minut (z pominięciem restartu podczas aktywnego wydruku):
+
+```bash
+sudo cp deploy/auto-update.sh /usr/local/bin/addipi-auto-update.sh
+sudo chmod 755 /usr/local/bin/addipi-auto-update.sh
+echo "pi ALL=(root) NOPASSWD: $(command -v systemctl) restart addipi-agent.service" | sudo tee /etc/sudoers.d/addipi-agent-update
+sudo chmod 440 /etc/sudoers.d/addipi-agent-update
+sudo cp deploy/addipi-agent-update.service deploy/addipi-agent-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now addipi-agent-update.timer
 ```
 
 ## 🏗️ Architektura
