@@ -60,6 +60,11 @@ class LightController:
         with self._lock:
             return self._read_gpio_state_locked()
 
+    @property
+    def has_auto_off_scheduled(self) -> bool:
+        with self._lock:
+            return self._auto_off_at is not None
+
     def _apply_locked(self, enabled: bool) -> bool:
         if self.gpio_available and GPIO is not None:
             GPIO.output(self.pin, self._level_for(enabled))
@@ -85,15 +90,26 @@ class LightController:
             logger.info(f'💡 Lampka GPIO {self.pin} przełączona: {"ON" if new_state else "OFF"}')
             return new_state
 
-    def schedule_auto_off(self, delay_seconds: float = DEFAULT_AUTO_OFF_SECONDS) -> None:
+    def _arm_auto_off_locked(self, delay_seconds: float, log_if_already_scheduled: bool) -> bool:
+        current = self._read_gpio_state_locked()
+        if not current:
+            self._auto_off_at = None
+            return False
+        was_scheduled = self._auto_off_at is not None
+        self._auto_off_at = time.time() + delay_seconds
+        if log_if_already_scheduled or not was_scheduled:
+            logger.info(f'⏲️ Zaplanowano automatyczne wyłączenie lampki za {int(delay_seconds)}s')
+        return True
+
+    def schedule_auto_off(self, delay_seconds: float = DEFAULT_AUTO_OFF_SECONDS) -> bool:
         """Planuje automatyczne zgaszenie lampki po określonym czasie (jeśli jest włączona)."""
         with self._lock:
-            current = self._read_gpio_state_locked()
-            if not current:
-                self._auto_off_at = None
-                return
-            self._auto_off_at = time.time() + delay_seconds
-            logger.info(f'⏲️ Zaplanowano automatyczne wyłączenie lampki za {int(delay_seconds)}s')
+            return self._arm_auto_off_locked(delay_seconds, log_if_already_scheduled=True)
+
+    def refresh_auto_off(self, delay_seconds: float = DEFAULT_AUTO_OFF_SECONDS) -> bool:
+        """Przedłuża czas auto-wyłączenia lampki bez logowania przy każdym odświeżeniu."""
+        with self._lock:
+            return self._arm_auto_off_locked(delay_seconds, log_if_already_scheduled=False)
 
     def cancel_auto_off(self) -> None:
         """Anuluje zaplanowane automatyczne wyłączenie lampki."""
@@ -102,19 +118,21 @@ class LightController:
                 self._auto_off_at = None
                 logger.info('⏲️ Anulowano zaplanowane auto-wyłączenie lampki')
 
-    def check_auto_off(self) -> None:
+    def check_auto_off(self) -> bool:
         """Sprawdza czy minął czas auto-wyłączenia i gasi lampkę."""
         with self._lock:
             if self._auto_off_at is None:
-                return
+                return False
             if time.time() < self._auto_off_at:
-                return
+                return False
             self._auto_off_at = None
             try:
                 self._apply_locked(False)
-                logger.info('💡 Lampka wyłączona automatycznie po zakończeniu druku')
+                logger.info('💡 Lampka wyłączona automatycznie po okresie bezczynności')
+                return True
             except Exception as e:
                 logger.error(f'Błąd podczas auto-wyłączania lampki: {e}')
+                return False
 
     def cleanup(self) -> None:
         """Zwalnia zasoby GPIO przy zamykaniu agenta."""
