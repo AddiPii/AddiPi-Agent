@@ -63,6 +63,95 @@ class PrinterAgent:
 
         logger.info('PrinterAgent zainicjalizowany')
 
+    @staticmethod
+    def _connection_result(
+        status: str,
+        is_connected: bool,
+        is_connecting: bool,
+        connection_state: str
+    ) -> Dict[str, Any]:
+        return {
+            'status': status,
+            'isConnected': is_connected,
+            'isConnecting': is_connecting,
+            'connectionState': connection_state,
+        }
+
+    @staticmethod
+    def _has_no_available_ports(available_ports: Any, force_attempt: bool) -> bool:
+        if force_attempt or os.getenv('OCTOPRINT_SERIAL_PORT'):
+            return False
+        return isinstance(available_ports, list) and len(available_ports) == 0
+
+    def _initiate_printer_connection(
+        self,
+        conn: Dict[str, Any],
+        force_attempt: bool
+    ) -> Optional[Dict[str, Any]]:
+        available_ports = conn.get('available_ports')
+        if self._has_no_available_ports(available_ports, force_attempt):
+            if not self._logged_no_ports:
+                logger.info(
+                    'OctoPrint rozłączony, brak wykrytych portów USB — oczekiwanie na włączenie drukarki...'
+                )
+                self._logged_no_ports = True
+            return self._connection_result(
+                'no_ports', False, False, conn.get('connection_state', 'Closed')
+            )
+
+        now = time.time()
+        if not force_attempt and (now - self.last_reconnect_attempt) < self.auto_reconnect_interval:
+            return self._connection_result(
+                'cooldown', False, False, conn.get('connection_state', 'Closed')
+            )
+
+        self._logged_no_ports = False
+        self.last_reconnect_attempt = now
+        logger.info(
+            f"Próba połączenia OctoPrint z drukarką (stan: {conn.get('connection_state')}, "
+            f"porty: {available_ports})..."
+        )
+        if not self.octoprint.connect_printer(conn_status=conn):
+            return self._connection_result(
+                'failed', False, False, conn.get('connection_state', 'Error')
+            )
+        return None
+
+    def _wait_for_printer_connection(self, wait_timeout: float) -> Dict[str, Any]:
+        attempt_started = time.time()
+        deadline = attempt_started + wait_timeout
+        while time.time() < deadline:
+            time.sleep(1.5)
+            conn = self.octoprint.get_connection_status()
+            if conn.get('is_connected'):
+                self._logged_no_ports = False
+                logger.info(
+                    f"Połączono OctoPrint z drukarką (stan: {conn.get('connection_state')})"
+                )
+                return self._connection_result(
+                    'connected', True, False, conn.get('connection_state', 'Operational')
+                )
+            if not conn.get('is_connecting') and (time.time() - attempt_started) > 4.0:
+                logger.warning(
+                    f"OctoPrint zakończył próbę połączenia bez powodzenia (stan: {conn.get('connection_state')})"
+                )
+                return self._connection_result(
+                    'failed', False, False, conn.get('connection_state', 'Offline')
+                )
+
+        conn = self.octoprint.get_connection_status()
+        if conn.get('is_connected'):
+            return self._connection_result(
+                'connected', True, False, conn.get('connection_state', 'Operational')
+            )
+        if conn.get('is_connecting'):
+            return self._connection_result(
+                'connecting', False, True, conn.get('connection_state', 'Connecting')
+            )
+        return self._connection_result(
+            'failed', False, False, conn.get('connection_state', 'Offline')
+        )
+
     def ensure_printer_connected(
         self,
         wait_timeout: float = 0.0,
@@ -72,141 +161,38 @@ class PrinterAgent:
         conn = self.octoprint.get_connection_status()
         if conn.get('is_connected'):
             self._logged_no_ports = False
-            return {
-                'status': 'connected',
-                'isConnected': True,
-                'isConnecting': False,
-                'connectionState': conn.get('connection_state', 'Operational'),
-            }
+            return self._connection_result(
+                'connected', True, False, conn.get('connection_state', 'Operational')
+            )
 
         if not conn.get('octoprint_reachable'):
-            return {
-                'status': 'failed',
-                'isConnected': False,
-                'isConnecting': False,
-                'connectionState': 'Unreachable',
-            }
+            return self._connection_result('failed', False, False, 'Unreachable')
 
         blocking = force_attempt or wait_timeout > 0
-        acquired = self._connect_lock.acquire(blocking=blocking)
-        if not acquired:
-            return {
-                'status': 'connecting',
-                'isConnected': False,
-                'isConnecting': True,
-                'connectionState': conn.get('connection_state', 'Connecting'),
-            }
+        if not self._connect_lock.acquire(blocking=blocking):
+            return self._connection_result(
+                'connecting', False, True, conn.get('connection_state', 'Connecting')
+            )
 
         try:
             conn = self.octoprint.get_connection_status()
             if conn.get('is_connected'):
                 self._logged_no_ports = False
-                return {
-                    'status': 'connected',
-                    'isConnected': True,
-                    'isConnecting': False,
-                    'connectionState': conn.get('connection_state', 'Operational'),
-                }
+                return self._connection_result(
+                    'connected', True, False, conn.get('connection_state', 'Operational')
+                )
 
             if not conn.get('is_connecting'):
-                available_ports = conn.get('available_ports')
-                if (
-                    not force_attempt
-                    and isinstance(available_ports, list)
-                    and len(available_ports) == 0
-                    and not os.getenv('OCTOPRINT_SERIAL_PORT')
-                ):
-                    if not self._logged_no_ports:
-                        logger.info(
-                            'OctoPrint rozłączony, brak wykrytych portów USB — oczekiwanie na włączenie drukarki...'
-                        )
-                        self._logged_no_ports = True
-                    return {
-                        'status': 'no_ports',
-                        'isConnected': False,
-                        'isConnecting': False,
-                        'connectionState': conn.get('connection_state', 'Closed'),
-                    }
-
-                now = time.time()
-                if not force_attempt and (now - self.last_reconnect_attempt) < self.auto_reconnect_interval:
-                    return {
-                        'status': 'cooldown',
-                        'isConnected': False,
-                        'isConnecting': False,
-                        'connectionState': conn.get('connection_state', 'Closed'),
-                    }
-
-                self._logged_no_ports = False
-                self.last_reconnect_attempt = now
-                logger.info(
-                    f"Próba połączenia OctoPrint z drukarką (stan: {conn.get('connection_state')}, "
-                    f"porty: {available_ports})..."
-                )
-                if not self.octoprint.connect_printer(conn_status=conn):
-                    return {
-                        'status': 'failed',
-                        'isConnected': False,
-                        'isConnecting': False,
-                        'connectionState': conn.get('connection_state', 'Error'),
-                    }
+                early_result = self._initiate_printer_connection(conn, force_attempt)
+                if early_result is not None:
+                    return early_result
 
             if wait_timeout <= 0:
-                return {
-                    'status': 'connecting',
-                    'isConnected': False,
-                    'isConnecting': True,
-                    'connectionState': conn.get('connection_state', 'Connecting'),
-                }
+                return self._connection_result(
+                    'connecting', False, True, conn.get('connection_state', 'Connecting')
+                )
 
-            attempt_started = time.time()
-            deadline = attempt_started + wait_timeout
-            while time.time() < deadline:
-                time.sleep(1.5)
-                conn = self.octoprint.get_connection_status()
-                if conn.get('is_connected'):
-                    self._logged_no_ports = False
-                    logger.info(
-                        f"Połączono OctoPrint z drukarką (stan: {conn.get('connection_state')})"
-                    )
-                    return {
-                        'status': 'connected',
-                        'isConnected': True,
-                        'isConnecting': False,
-                        'connectionState': conn.get('connection_state', 'Operational'),
-                    }
-                if not conn.get('is_connecting') and (time.time() - attempt_started) > 4.0:
-                    logger.warning(
-                        f"OctoPrint zakończył próbę połączenia bez powodzenia (stan: {conn.get('connection_state')})"
-                    )
-                    return {
-                        'status': 'failed',
-                        'isConnected': False,
-                        'isConnecting': False,
-                        'connectionState': conn.get('connection_state', 'Offline'),
-                    }
-
-            conn = self.octoprint.get_connection_status()
-            if conn.get('is_connected'):
-                return {
-                    'status': 'connected',
-                    'isConnected': True,
-                    'isConnecting': False,
-                    'connectionState': conn.get('connection_state', 'Operational'),
-                }
-            if conn.get('is_connecting'):
-                return {
-                    'status': 'connecting',
-                    'isConnected': False,
-                    'isConnecting': True,
-                    'connectionState': conn.get('connection_state', 'Connecting'),
-                }
-            return {
-                'status': 'failed',
-                'isConnected': False,
-                'isConnecting': False,
-                'connectionState': conn.get('connection_state', 'Offline'),
-            }
+            return self._wait_for_printer_connection(wait_timeout)
         finally:
             self._connect_lock.release()
 
@@ -256,60 +242,58 @@ class PrinterAgent:
         except Exception as e:
             logger.error(f'Błąd wysyłania telemetrii: {e}')
 
+    def _report_print_failed(self, job_id: str, file_id: str, reason: str) -> bool:
+        self.send_telemetry('print_failed', {
+            'jobId': job_id,
+            'fileId': file_id,
+            'reason': reason
+        })
+        return False
+
+    def _ensure_printer_ready_for_job(self, job_id: str) -> bool:
+        if self.octoprint.is_printer_ready():
+            return True
+
+        logger.warning(
+            f'Drukarka nie jest gotowa przed zadaniem {job_id} — próba połączenia z OctoPrint...'
+        )
+        connect_result = self.ensure_printer_connected(
+            wait_timeout=20.0,
+            force_attempt=True
+        )
+        if not connect_result.get('isConnected'):
+            return self.octoprint.is_printer_ready()
+
+        if self.octoprint.is_printer_ready():
+            return True
+
+        for _ in range(5):
+            time.sleep(1)
+            if self.octoprint.is_printer_ready():
+                return True
+
+        return False
+
     def start_print_job(self, file_id: str, job_id: str) -> bool:
         """Rozpoczyna zadanie drukowania"""
         try:
             # Sprawdź stan drukarki; jeśli rozłączona, spróbuj najpierw połączyć w OctoPrint
-            if not self.octoprint.is_printer_ready():
-                logger.warning(
-                    f'Drukarka nie jest gotowa przed zadaniem {job_id} — próba połączenia z OctoPrint...'
-                )
-                connect_result = self.ensure_printer_connected(
-                    wait_timeout=20.0,
-                    force_attempt=True
-                )
-                if connect_result.get('isConnected') and not self.octoprint.is_printer_ready():
-                    for _ in range(5):
-                        time.sleep(1)
-                        if self.octoprint.is_printer_ready():
-                            break
-
-                if not self.octoprint.is_printer_ready():
-                    logger.error('Drukarka nie jest gotowa')
-                    self.send_telemetry('print_failed', {
-                        'jobId': job_id,
-                        'fileId': file_id,
-                        'reason': 'printer_not_ready'
-                    })
-                    return False
+            if not self._ensure_printer_ready_for_job(job_id):
+                logger.error('Drukarka nie jest gotowa')
+                return self._report_print_failed(job_id, file_id, 'printer_not_ready')
 
             # Pobierz plik z Blob Storage
             local_path = self.download_file_from_blob(file_id)
             if not local_path:
-                self.send_telemetry('print_failed', {
-                    'jobId': job_id,
-                    'fileId': file_id,
-                    'reason': 'download_failed'
-                })
-                return False
+                return self._report_print_failed(job_id, file_id, 'download_failed')
 
             # Upload do OctoPrint
             if not self.octoprint.upload_and_select_file(local_path, file_id):
-                self.send_telemetry('print_failed', {
-                    'jobId': job_id,
-                    'fileId': file_id,
-                    'reason': 'upload_to_octoprint_failed'
-                })
-                return False
+                return self._report_print_failed(job_id, file_id, 'upload_to_octoprint_failed')
 
             # Rozpocznij druk
             if not self.octoprint.start_print():
-                self.send_telemetry('print_failed', {
-                    'jobId': job_id,
-                    'fileId': file_id,
-                    'reason': 'start_print_failed'
-                })
-                return False
+                return self._report_print_failed(job_id, file_id, 'start_print_failed')
 
             self.current_job_id = job_id
             self.current_file_id = file_id
@@ -328,12 +312,7 @@ class PrinterAgent:
 
         except Exception as e:
             logger.error(f'Błąd w start_print_job: {e}')
-            self.send_telemetry('print_failed', {
-                'jobId': job_id,
-                'fileId': file_id,
-                'reason': str(e)
-            })
-            return False
+            return self._report_print_failed(job_id, file_id, str(e))
 
     def handle_start_print_method(self, request) -> MethodResponse:
         """Obsługuje metodę startPrint z IoT Hub"""
