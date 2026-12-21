@@ -276,6 +276,7 @@ class PrinterAgent:
 
     def start_print_job(self, file_id: str, job_id: str) -> bool:
         """Rozpoczyna zadanie drukowania"""
+        local_path: Optional[str] = None
         try:
             # Sprawdź stan drukarki; jeśli rozłączona, spróbuj najpierw połączyć w OctoPrint
             if not self._ensure_printer_ready_for_job(job_id):
@@ -313,6 +314,12 @@ class PrinterAgent:
         except Exception as e:
             logger.error(f'Błąd w start_print_job: {e}')
             return self._report_print_failed(job_id, file_id, str(e))
+        finally:
+            if local_path:
+                try:
+                    os.remove(local_path)
+                except OSError as cleanup_err:
+                    logger.warning(f'Nie udało się usunąć tymczasowego pliku {local_path}: {cleanup_err}')
 
     def handle_start_print_method(self, request) -> MethodResponse:
         """Obsługuje metodę startPrint z IoT Hub"""
@@ -402,13 +409,17 @@ class PrinterAgent:
         if not self.is_printing:
             return
 
-        job_info = self.octoprint.get_job_info()
-        progress = job_info.get('progress', {})
-        state = job_info.get('state', 'Unknown')
+        job_info = self.octoprint.get_job_info() or {}
+        progress = job_info.get('progress') or {}
+        raw_state = job_info.get('state')
+        state = raw_state if isinstance(raw_state, str) and raw_state else 'Unknown'
 
-        completion = progress.get('completion', 0)
-        print_time = progress.get('printTime', 0)
-        print_time_left = progress.get('printTimeLeft', 0)
+        raw_completion = progress.get('completion')
+        completion = float(raw_completion) if isinstance(raw_completion, (int, float)) else 0.0
+        raw_print_time = progress.get('printTime')
+        print_time = raw_print_time if isinstance(raw_print_time, (int, float)) else 0
+        raw_print_time_left = progress.get('printTimeLeft')
+        print_time_left = raw_print_time_left if isinstance(raw_print_time_left, (int, float)) else 0
 
         logger.info(
             f'Stan druku: {state}, Postęp: {completion:.1f}%, '
@@ -428,8 +439,9 @@ class PrinterAgent:
             })
             self.last_progress_report = current_time
 
+        state_lower = state.lower()
         # Sprawdź czy druk się zakończył
-        if state.lower() in ['operational', 'ready'] and self.is_printing:
+        if state_lower in ['operational', 'ready'] and self.is_printing:
             # Druk zakończony pomyślnie
             print_duration = time.time() - self.print_start_time if self.print_start_time else 0
             self.send_telemetry('print_completed', {
@@ -449,7 +461,11 @@ class PrinterAgent:
             # Automatycznie wyłącz lampkę po okresie bezczynności od zakończenia druku
             self.light.schedule_auto_off(self.light_auto_off_seconds)
 
-        elif state.lower() in ['error', 'offline'] and self.is_printing:
+        elif (
+            state_lower in ['error', 'offline', 'closed']
+            or state_lower.startswith('offline')
+            or state_lower.startswith('error')
+        ) and self.is_printing:
             # Druk zakończony błędem
             self.send_telemetry('print_failed', {
                 'jobId': self.current_job_id,
@@ -486,12 +502,15 @@ class PrinterAgent:
 
             # Główna pętla monitorowania
             while True:
-                if not self.is_printing:
-                    self.ensure_printer_connected(wait_timeout=0.0, force_attempt=False)
-                self.monitor_print_progress()
-                if not self.is_printing and self.light.is_on and not self.light.has_auto_off_scheduled:
-                    self.light.schedule_auto_off(self.light_auto_off_seconds)
-                self.light.check_auto_off()
+                try:
+                    if not self.is_printing:
+                        self.ensure_printer_connected(wait_timeout=0.0, force_attempt=False)
+                    self.monitor_print_progress()
+                    if not self.is_printing and self.light.is_on and not self.light.has_auto_off_scheduled:
+                        self.light.schedule_auto_off(self.light_auto_off_seconds)
+                    self.light.check_auto_off()
+                except Exception as loop_err:
+                    logger.error(f'Błąd w iteracji pętli monitorowania: {loop_err}', exc_info=True)
                 time.sleep(10)  # Sprawdzaj co 10 sekund
 
         except KeyboardInterrupt:
@@ -524,7 +543,7 @@ class PrinterAgent:
                 response = MethodResponse.create_from_method_request(
                     request,
                     404,
-                    {'error': f'Method {request.name} not found'}
+                    json.dumps({'error': f'Method {request.name} not found'})
                 )
 
             self.iot_client.send_method_response(response)
@@ -533,11 +552,16 @@ class PrinterAgent:
 
         except Exception as e:
             logger.error(f'❌ Błąd obsługi metody {request.name}: {e}')
-            return MethodResponse.create_from_method_request(
+            error_response = MethodResponse.create_from_method_request(
                 request,
                 500,
-                {'error': str(e)}
+                json.dumps({'error': str(e)})
             )
+            try:
+                self.iot_client.send_method_response(error_response)
+            except Exception as send_err:
+                logger.error(f'❌ Nie udało się wysłać odpowiedzi błędu dla {request.name}: {send_err}')
+            return error_response
 
     def _parse_method_payload(self, raw_payload) -> Dict[str, Any]:
         if isinstance(raw_payload, str) and raw_payload.strip():
